@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include "butteraugli/butteraugli.h"
 
@@ -360,16 +361,27 @@ void CreateHeatMapImage(const ImageF& distmap, double good_threshold,
 
 // main() function, within butteraugli namespace for convenience.
 int Run(int argc, char* argv[]) {
-  if (argc != 3 && argc != 4) {
+  int num_threads = 1;
+  int arg_start = 1;
+
+  // Parse -threads N flag
+  if (argc >= 3 && strcmp(argv[1], "-threads") == 0) {
+    num_threads = atoi(argv[2]);
+    if (num_threads < 1) num_threads = 1;
+    arg_start = 3;
+  }
+
+  int remaining = argc - arg_start;
+  if (remaining != 2 && remaining != 3) {
     fprintf(stderr,
-            "Usage: %s {image1.(png|jpg|jpeg)} {image2.(png|jpg|jpeg)} "
+            "Usage: %s [-threads N] {image1.(png|jpg|jpeg)} {image2.(png|jpg|jpeg)} "
             "[heatmap.ppm]\n",
             argv[0]);
     return 1;
   }
 
-  std::vector<Image8> rgb1 = ReadImageOrDie(argv[1]);
-  std::vector<Image8> rgb2 = ReadImageOrDie(argv[2]);
+  std::vector<Image8> rgb1 = ReadImageOrDie(argv[arg_start]);
+  std::vector<Image8> rgb2 = ReadImageOrDie(argv[arg_start + 1]);
 
   if (rgb1.size() == 3 && rgb2.size() == 4) {
     // Adding a missing alpha channel to one of the images.
@@ -426,15 +438,15 @@ int Run(int argc, char* argv[]) {
   }
   printf("%lf\n", diff_value);
 
-  if (argc == 4) {
+  if (remaining == 3) {
     const double good_quality = ::butteraugli::ButteraugliFuzzyInverse(1.5);
     const double bad_quality = ::butteraugli::ButteraugliFuzzyInverse(0.5);
     std::vector<uint8_t> rgb;
     CreateHeatMapImage(*diff_map_ptr, good_quality, bad_quality,
                        rgb1[0].xsize(), rgb2[0].ysize(), &rgb);
-    FILE* const fmap = fopen(argv[3], "wb");
+    FILE* const fmap = fopen(argv[arg_start + 2], "wb");
     if (fmap == NULL) {
-      fprintf(stderr, "Cannot open %s\n", argv[3]);
+      fprintf(stderr, "Cannot open %s\n", argv[arg_start + 2]);
       perror("fopen");
       return 1;
     }

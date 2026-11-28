@@ -39,6 +39,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 
 // Restricted pointers speed up Convolution(); MSVC uses a different keyword.
@@ -56,6 +61,44 @@
 #endif
 
 namespace butteraugli {
+
+// ThreadPool implementation for deterministic parallel execution.
+ThreadPool::ThreadPool(int num_threads) : num_threads_(num_threads) {
+  if (num_threads_ < 1) num_threads_ = 1;
+}
+
+ThreadPool::~ThreadPool() {}
+
+void ThreadPool::ParallelFor(size_t total, std::function<void(size_t, size_t)> func) {
+  if (num_threads_ <= 1 || total <= 1) {
+    func(0, total);
+    return;
+  }
+  size_t per_thread = total / num_threads_;
+  size_t remainder = total % num_threads_;
+  std::vector<std::thread> threads;
+  threads.reserve(num_threads_);
+  size_t start = 0;
+  for (int i = 0; i < num_threads_; ++i) {
+    size_t chunk = per_thread + (static_cast<size_t>(i) < remainder ? 1 : 0);
+    if (chunk == 0) break;
+    size_t end = start + chunk;
+    threads.emplace_back([func, start, end]() { func(start, end); });
+    start = end;
+  }
+  for (auto& t : threads) t.join();
+}
+
+// Helper: run a row-based function in parallel.
+template<typename Func>
+static void ParallelRows(int num_threads, size_t ysize, Func&& func) {
+  if (num_threads <= 1) {
+    func(0, ysize);
+    return;
+  }
+  ThreadPool pool(num_threads);
+  pool.ParallelFor(ysize, std::forward<Func>(func));
+}
 
 void *CacheAligned::Allocate(const size_t bytes) {
   PROFILER_FUNC;
@@ -494,7 +537,8 @@ static ImageF SuppressXByY(size_t xsize, size_t ysize,
 static void SeparateFrequencies(
     size_t xsize, size_t ysize,
     const std::vector<ImageF>& xyb,
-    PsychoImage &ps) {
+    PsychoImage &ps,
+    int num_threads = 1) {
   PROFILER_FUNC;
   ps.lf.resize(3);   // XYB
   ps.mf.resize(3);   // XYB
@@ -515,9 +559,23 @@ static void SeparateFrequencies(
     ps.lf[i] = Blur(xyb[i], kSigmaLf, border_lf);
     // ... and keep everything else in mf.
     ps.mf[i] = ImageF(xsize, ysize);
-    for (size_t y = 0; y < ysize; ++y) {
-      for (size_t x = 0; x < xsize; ++x) {
-        ps.mf[i].Row(y)[x] = xyb[i].Row(y)[x] - ps.lf[i].Row(y)[x];
+    if (num_threads > 1) {
+      ThreadPool pool(num_threads);
+      pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+        for (size_t y = y_start; y < y_end; ++y) {
+          const float* row_xyb = xyb[i].Row(y);
+          const float* row_lf = ps.lf[i].Row(y);
+          float* row_mf = ps.mf[i].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_mf[x] = row_xyb[x] - row_lf[x];
+          }
+        }
+      });
+    } else {
+      for (size_t y = 0; y < ysize; ++y) {
+        for (size_t x = 0; x < xsize; ++x) {
+          ps.mf[i].Row(y)[x] = xyb[i].Row(y)[x] - ps.lf[i].Row(y)[x];
+        }
       }
     }
     if (i == 2) {
@@ -526,32 +584,73 @@ static void SeparateFrequencies(
     }
     // Divide mf into mf and hf.
     ps.hf[i] = ImageF(xsize, ysize);
-    for (size_t y = 0; y < ysize; ++y) {
-      float* BUTTERAUGLI_RESTRICT const row_mf = ps.mf[i].Row(y);
-      float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[i].Row(y);
-      for (size_t x = 0; x < xsize; ++x) {
-        row_hf[x] = row_mf[x];
+    if (num_threads > 1) {
+      ThreadPool pool(num_threads);
+      pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+        for (size_t y = y_start; y < y_end; ++y) {
+          float* row_mf = ps.mf[i].Row(y);
+          float* row_hf = ps.hf[i].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_hf[x] = row_mf[x];
+          }
+        }
+      });
+    } else {
+      for (size_t y = 0; y < ysize; ++y) {
+        float* BUTTERAUGLI_RESTRICT const row_mf = ps.mf[i].Row(y);
+        float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[i].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          row_hf[x] = row_mf[x];
+        }
       }
     }
     ps.mf[i] = Blur(ps.mf[i], kSigmaHf, border_mf);
     static const double w0 = 0.120079806822;
     static const double w1 = 0.03430529365;
     if (i == 0) {
-      for (size_t y = 0; y < ysize; ++y) {
-        float* BUTTERAUGLI_RESTRICT const row_mf = ps.mf[0].Row(y);
-        float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[0].Row(y);
-        for (size_t x = 0; x < xsize; ++x) {
-          row_hf[x] -= row_mf[x];
-          row_mf[x] = RemoveRangeAroundZero(w0, row_mf[x]);
+      if (num_threads > 1) {
+        ThreadPool pool(num_threads);
+        pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+          for (size_t y = y_start; y < y_end; ++y) {
+            float* row_mf = ps.mf[0].Row(y);
+            float* row_hf = ps.hf[0].Row(y);
+            for (size_t x = 0; x < xsize; ++x) {
+              row_hf[x] -= row_mf[x];
+              row_mf[x] = RemoveRangeAroundZero(w0, row_mf[x]);
+            }
+          }
+        });
+      } else {
+        for (size_t y = 0; y < ysize; ++y) {
+          float* BUTTERAUGLI_RESTRICT const row_mf = ps.mf[0].Row(y);
+          float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[0].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_hf[x] -= row_mf[x];
+            row_mf[x] = RemoveRangeAroundZero(w0, row_mf[x]);
+          }
         }
       }
     } else {
-      for (size_t y = 0; y < ysize; ++y) {
-        float* BUTTERAUGLI_RESTRICT const row_mf = ps.mf[1].Row(y);
-        float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[1].Row(y);
-        for (size_t x = 0; x < xsize; ++x) {
-          row_hf[x] -= row_mf[x];
-          row_mf[x] = AmplifyRangeAroundZero(w1, row_mf[x]);
+      if (num_threads > 1) {
+        ThreadPool pool(num_threads);
+        pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+          for (size_t y = y_start; y < y_end; ++y) {
+            float* row_mf = ps.mf[1].Row(y);
+            float* row_hf = ps.hf[1].Row(y);
+            for (size_t x = 0; x < xsize; ++x) {
+              row_hf[x] -= row_mf[x];
+              row_mf[x] = AmplifyRangeAroundZero(w1, row_mf[x]);
+            }
+          }
+        });
+      } else {
+        for (size_t y = 0; y < ysize; ++y) {
+          float* BUTTERAUGLI_RESTRICT const row_mf = ps.mf[1].Row(y);
+          float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[1].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_hf[x] -= row_mf[x];
+            row_mf[x] = AmplifyRangeAroundZero(w1, row_mf[x]);
+          }
         }
       }
     }
@@ -563,11 +662,24 @@ static void SeparateFrequencies(
   for (int i = 0; i < 2; ++i) {
     // Divide hf into hf and uhf.
     ps.uhf[i] = ImageF(xsize, ysize);
-    for (size_t y = 0; y < ysize; ++y) {
-      float* BUTTERAUGLI_RESTRICT const row_uhf = ps.uhf[i].Row(y);
-      float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[i].Row(y);
-      for (size_t x = 0; x < xsize; ++x) {
-        row_uhf[x] = row_hf[x];
+    if (num_threads > 1) {
+      ThreadPool pool(num_threads);
+      pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+        for (size_t y = y_start; y < y_end; ++y) {
+          float* row_uhf = ps.uhf[i].Row(y);
+          float* row_hf = ps.hf[i].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_uhf[x] = row_hf[x];
+          }
+        }
+      });
+    } else {
+      for (size_t y = 0; y < ysize; ++y) {
+        float* BUTTERAUGLI_RESTRICT const row_uhf = ps.uhf[i].Row(y);
+        float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[i].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          row_uhf[x] = row_hf[x];
+        }
       }
     }
     ps.hf[i] = Blur(ps.hf[i], kSigmaUhf, border_hf);
@@ -582,28 +694,61 @@ static void SeparateFrequencies(
     static const float kRegUhf = 2000 * kMulRegUhf;
 
     if (i == 0) {
-      for (size_t y = 0; y < ysize; ++y) {
-        float* BUTTERAUGLI_RESTRICT const row_uhf = ps.uhf[0].Row(y);
-        float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[0].Row(y);
-        for (size_t x = 0; x < xsize; ++x) {
-          row_uhf[x] -= row_hf[x];
-          row_hf[x] = RemoveRangeAroundZero(kRemoveHfRange, row_hf[x]);
+      if (num_threads > 1) {
+        ThreadPool pool(num_threads);
+        pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+          for (size_t y = y_start; y < y_end; ++y) {
+            float* row_uhf = ps.uhf[0].Row(y);
+            float* row_hf = ps.hf[0].Row(y);
+            for (size_t x = 0; x < xsize; ++x) {
+              row_uhf[x] -= row_hf[x];
+              row_hf[x] = RemoveRangeAroundZero(kRemoveHfRange, row_hf[x]);
+            }
+          }
+        });
+      } else {
+        for (size_t y = 0; y < ysize; ++y) {
+          float* BUTTERAUGLI_RESTRICT const row_uhf = ps.uhf[0].Row(y);
+          float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[0].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_uhf[x] -= row_hf[x];
+            row_hf[x] = RemoveRangeAroundZero(kRemoveHfRange, row_hf[x]);
+          }
         }
       }
     } else {
-      for (size_t y = 0; y < ysize; ++y) {
-        float* BUTTERAUGLI_RESTRICT const row_uhf = ps.uhf[1].Row(y);
-        float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[1].Row(y);
-        float* BUTTERAUGLI_RESTRICT const row_lf = ps.lf[1].Row(y);
-        for (size_t x = 0; x < xsize; ++x) {
-          row_uhf[x] -= row_hf[x];
-          row_hf[x] = MaximumClamp(row_hf[x], kMaxclampHf);
-          row_uhf[x] = MaximumClamp(row_uhf[x], kMaxclampUhf);
-          row_uhf[x] = SuppressUhfInBrightAreas(row_uhf[x], row_lf[x],
-                                                kMulSuppressUhf, kRegUhf);
-          row_hf[x] = SuppressHfInBrightAreas(row_hf[x], row_lf[x],
-                                              kMulSuppressHf, kRegHf);
-
+      if (num_threads > 1) {
+        ThreadPool pool(num_threads);
+        pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+          for (size_t y = y_start; y < y_end; ++y) {
+            float* row_uhf = ps.uhf[1].Row(y);
+            float* row_hf = ps.hf[1].Row(y);
+            float* row_lf = ps.lf[1].Row(y);
+            for (size_t x = 0; x < xsize; ++x) {
+              row_uhf[x] -= row_hf[x];
+              row_hf[x] = MaximumClamp(row_hf[x], kMaxclampHf);
+              row_uhf[x] = MaximumClamp(row_uhf[x], kMaxclampUhf);
+              row_uhf[x] = SuppressUhfInBrightAreas(row_uhf[x], row_lf[x],
+                                                    kMulSuppressUhf, kRegUhf);
+              row_hf[x] = SuppressHfInBrightAreas(row_hf[x], row_lf[x],
+                                                  kMulSuppressHf, kRegHf);
+            }
+          }
+        });
+      } else {
+        for (size_t y = 0; y < ysize; ++y) {
+          float* BUTTERAUGLI_RESTRICT const row_uhf = ps.uhf[1].Row(y);
+          float* BUTTERAUGLI_RESTRICT const row_hf = ps.hf[1].Row(y);
+          float* BUTTERAUGLI_RESTRICT const row_lf = ps.lf[1].Row(y);
+          for (size_t x = 0; x < xsize; ++x) {
+            row_uhf[x] -= row_hf[x];
+            row_hf[x] = MaximumClamp(row_hf[x], kMaxclampHf);
+            row_uhf[x] = MaximumClamp(row_uhf[x], kMaxclampUhf);
+            row_uhf[x] = SuppressUhfInBrightAreas(row_uhf[x], row_lf[x],
+                                                  kMulSuppressUhf, kRegUhf);
+            row_hf[x] = SuppressHfInBrightAreas(row_hf[x], row_lf[x],
+                                                kMulSuppressHf, kRegHf);
+          }
         }
       }
     }
@@ -612,16 +757,34 @@ static void SeparateFrequencies(
   // planes and only the X and Y channels.
   // Convert low freq xyb to vals space so that we can do a simple squared sum
   // diff on the low frequencies later.
-  for (size_t y = 0; y < ysize; ++y) {
-    float* BUTTERAUGLI_RESTRICT const row_x = ps.lf[0].Row(y);
-    float* BUTTERAUGLI_RESTRICT const row_y = ps.lf[1].Row(y);
-    float* BUTTERAUGLI_RESTRICT const row_b = ps.lf[2].Row(y);
-    for (size_t x = 0; x < xsize; ++x) {
-      float valx, valy, valb;
-      XybLowFreqToVals(row_x[x], row_y[x], row_b[x], &valx, &valy, &valb);
-      row_x[x] = valx;
-      row_y[x] = valy;
-      row_b[x] = valb;
+  if (num_threads > 1) {
+    ThreadPool pool(num_threads);
+    pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+      for (size_t y = y_start; y < y_end; ++y) {
+        float* row_x = ps.lf[0].Row(y);
+        float* row_y = ps.lf[1].Row(y);
+        float* row_b = ps.lf[2].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          float valx, valy, valb;
+          XybLowFreqToVals(row_x[x], row_y[x], row_b[x], &valx, &valy, &valb);
+          row_x[x] = valx;
+          row_y[x] = valy;
+          row_b[x] = valb;
+        }
+      }
+    });
+  } else {
+    for (size_t y = 0; y < ysize; ++y) {
+      float* BUTTERAUGLI_RESTRICT const row_x = ps.lf[0].Row(y);
+      float* BUTTERAUGLI_RESTRICT const row_y = ps.lf[1].Row(y);
+      float* BUTTERAUGLI_RESTRICT const row_b = ps.lf[2].Row(y);
+      for (size_t x = 0; x < xsize; ++x) {
+        float valx, valy, valb;
+        XybLowFreqToVals(row_x[x], row_y[x], row_b[x], &valx, &valy, &valb);
+        row_x[x] = valx;
+        row_y[x] = valy;
+        row_b[x] = valb;
+      }
     }
   }
 }
@@ -630,44 +793,68 @@ static void SameNoiseLevels(const ImageF& i0, const ImageF& i1,
                             const double kSigma,
                             const double w,
                             const double maxclamp,
-                            ImageF* BUTTERAUGLI_RESTRICT diffmap) {
-  ImageF blurred(i0.xsize(), i0.ysize());
-  for (size_t y = 0; y < i0.ysize(); ++y) {
-    const float* BUTTERAUGLI_RESTRICT const row0 = i0.Row(y);
-    const float* BUTTERAUGLI_RESTRICT const row1 = i1.Row(y);
-    float* BUTTERAUGLI_RESTRICT const to = blurred.Row(y);
-    for (size_t x = 0; x < i0.xsize(); ++x) {
-      double v0 = fabs(row0[x]);
-      double v1 = fabs(row1[x]);
-      if (v0 > maxclamp) v0 = maxclamp;
-      if (v1 > maxclamp) v1 = maxclamp;
-      to[x] = v0 - v1;
+                            ImageF* BUTTERAUGLI_RESTRICT diffmap,
+                            int num_threads = 1) {
+  const size_t snl_xsize = i0.xsize();
+  const size_t snl_ysize = i0.ysize();
+  ImageF blurred(snl_xsize, snl_ysize);
+  ParallelRows(num_threads, snl_ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      const float* row0 = i0.Row(y);
+      const float* row1 = i1.Row(y);
+      float* to = blurred.Row(y);
+      for (size_t x = 0; x < snl_xsize; ++x) {
+        double v0 = fabs(row0[x]);
+        double v1 = fabs(row1[x]);
+        if (v0 > maxclamp) v0 = maxclamp;
+        if (v1 > maxclamp) v1 = maxclamp;
+        to[x] = v0 - v1;
+      }
     }
-
-  }
+  });
   blurred = Blur(blurred, kSigma, 0.0);
-  for (size_t y = 0; y < i0.ysize(); ++y) {
-    const float* BUTTERAUGLI_RESTRICT const row = blurred.Row(y);
-    float* BUTTERAUGLI_RESTRICT const row_diff = diffmap->Row(y);
-    for (size_t x = 0; x < i0.xsize(); ++x) {
-      double diff = row[x];
-      row_diff[x] += w * diff * diff;
+  ParallelRows(num_threads, snl_ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      const float* row = blurred.Row(y);
+      float* row_diff = diffmap->Row(y);
+      for (size_t x = 0; x < snl_xsize; ++x) {
+        double diff_val = row[x];
+        row_diff[x] += w * diff_val * diff_val;
+      }
     }
-  }
+  });
 }
 
 static void L2Diff(const ImageF& i0, const ImageF& i1, const double w,
-                   ImageF* BUTTERAUGLI_RESTRICT diffmap) {
+                   ImageF* BUTTERAUGLI_RESTRICT diffmap,
+                   int num_threads = 1) {
   if (w == 0) {
     return;
   }
-  for (size_t y = 0; y < i0.ysize(); ++y) {
-    const float* BUTTERAUGLI_RESTRICT const row0 = i0.Row(y);
-    const float* BUTTERAUGLI_RESTRICT const row1 = i1.Row(y);
-    float* BUTTERAUGLI_RESTRICT const row_diff = diffmap->Row(y);
-    for (size_t x = 0; x < i0.xsize(); ++x) {
-      double diff = row0[x] - row1[x];
-      row_diff[x] += w * diff * diff;
+  const size_t ysize = i0.ysize();
+  const size_t xsize = i0.xsize();
+  if (num_threads > 1) {
+    ThreadPool pool(num_threads);
+    pool.ParallelFor(ysize, [&](size_t y_start, size_t y_end) {
+      for (size_t y = y_start; y < y_end; ++y) {
+        const float* row0 = i0.Row(y);
+        const float* row1 = i1.Row(y);
+        float* row_diff = diffmap->Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          double diff = row0[x] - row1[x];
+          row_diff[x] += w * diff * diff;
+        }
+      }
+    });
+  } else {
+    for (size_t y = 0; y < ysize; ++y) {
+      const float* BUTTERAUGLI_RESTRICT const row0 = i0.Row(y);
+      const float* BUTTERAUGLI_RESTRICT const row1 = i1.Row(y);
+      float* BUTTERAUGLI_RESTRICT const row_diff = diffmap->Row(y);
+      for (size_t x = 0; x < xsize; ++x) {
+        double diff = row0[x] - row1[x];
+        row_diff[x] += w * diff * diff;
+      }
     }
   }
 }
@@ -677,73 +864,85 @@ static void L2Diff(const ImageF& i0, const ImageF& i1, const double w,
 static void L2DiffAsymmetric(const ImageF& i0, const ImageF& i1,
                              double w_0gt1,
                              double w_0lt1,
-                             ImageF* BUTTERAUGLI_RESTRICT diffmap) {
+                             ImageF* BUTTERAUGLI_RESTRICT diffmap,
+                             int num_threads = 1) {
   if (w_0gt1 == 0 && w_0lt1 == 0) {
     return;
   }
   w_0gt1 *= 0.8;
   w_0lt1 *= 0.8;
-  for (size_t y = 0; y < i0.ysize(); ++y) {
-    const float* BUTTERAUGLI_RESTRICT const row0 = i0.Row(y);
-    const float* BUTTERAUGLI_RESTRICT const row1 = i1.Row(y);
-    float* BUTTERAUGLI_RESTRICT const row_diff = diffmap->Row(y);
-    for (size_t x = 0; x < i0.xsize(); ++x) {
-      // Primary symmetric quadratic objective.
-      double diff = row0[x] - row1[x];
-      row_diff[x] += w_0gt1 * diff * diff;
+  const size_t l2da_ysize = i0.ysize();
+  const size_t l2da_xsize = i0.xsize();
+  const double w0 = w_0gt1;
+  const double w1 = w_0lt1;
+  ParallelRows(num_threads, l2da_ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      const float* row0 = i0.Row(y);
+      const float* row1 = i1.Row(y);
+      float* row_diff = diffmap->Row(y);
+      for (size_t x = 0; x < l2da_xsize; ++x) {
+        // Primary symmetric quadratic objective.
+        double diff = row0[x] - row1[x];
+        row_diff[x] += w0 * diff * diff;
 
-      // Secondary half-open quadratic objectives.
-      const double fabs0 = fabs(row0[x]);
-      const double too_small = 0.4 * fabs0;
-      const double too_big = 1.0 * fabs0;
+        // Secondary half-open quadratic objectives.
+        const double fabs0 = fabs(row0[x]);
+        const double too_small = 0.4 * fabs0;
+        const double too_big = 1.0 * fabs0;
 
-      if (row0[x] < 0) {
-        if (row1[x] > -too_small) {
-          double v = row1[x] + too_small;
-          row_diff[x] += w_0lt1 * v * v;
-        } else if (row1[x] < -too_big) {
-          double v = -row1[x] - too_big;
-          row_diff[x] += w_0lt1 * v * v;
-        }
-      } else {
-        if (row1[x] < too_small) {
-          double v = too_small - row1[x];
-          row_diff[x] += w_0lt1 * v * v;
-        } else if (row1[x] > too_big) {
-          double v = row1[x] - too_big;
-          row_diff[x] += w_0lt1 * v * v;
+        if (row0[x] < 0) {
+          if (row1[x] > -too_small) {
+            double v = row1[x] + too_small;
+            row_diff[x] += w1 * v * v;
+          } else if (row1[x] < -too_big) {
+            double v = -row1[x] - too_big;
+            row_diff[x] += w1 * v * v;
+          }
+        } else {
+          if (row1[x] < too_small) {
+            double v = too_small - row1[x];
+            row_diff[x] += w1 * v * v;
+          } else if (row1[x] > too_big) {
+            double v = row1[x] - too_big;
+            row_diff[x] += w1 * v * v;
+          }
         }
       }
     }
-  }
+  });
 }
 
 // Making a cluster of local errors to be more impactful than
 // just a single error.
-ImageF CalculateDiffmap(const ImageF& diffmap_in) {
+ImageF CalculateDiffmap(const ImageF& diffmap_in, int num_threads = 1) {
   PROFILER_FUNC;
   // Take square root.
-  ImageF diffmap(diffmap_in.xsize(), diffmap_in.ysize());
+  const size_t cd_xsize = diffmap_in.xsize();
+  const size_t cd_ysize = diffmap_in.ysize();
+  ImageF diffmap(cd_xsize, cd_ysize);
   static const float kInitialSlope = 100.0f;
-  for (size_t y = 0; y < diffmap.ysize(); ++y) {
-    const float* const BUTTERAUGLI_RESTRICT row_in = diffmap_in.Row(y);
-    float* const BUTTERAUGLI_RESTRICT row_out = diffmap.Row(y);
-    for (size_t x = 0; x < diffmap.xsize(); ++x) {
-      const float orig_val = row_in[x];
-      // TODO(b/29974893): Until that is fixed do not call sqrt on very small
-      // numbers.
-      row_out[x] = (orig_val < (1.0f / (kInitialSlope * kInitialSlope))
-                    ? kInitialSlope * orig_val
-                    : std::sqrt(orig_val));
+  ParallelRows(num_threads, cd_ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      const float* row_in = diffmap_in.Row(y);
+      float* row_out = diffmap.Row(y);
+      for (size_t x = 0; x < cd_xsize; ++x) {
+        const float orig_val = row_in[x];
+        // TODO(b/29974893): Until that is fixed do not call sqrt on very small
+        // numbers.
+        row_out[x] = (orig_val < (1.0f / (kInitialSlope * kInitialSlope))
+                      ? kInitialSlope * orig_val
+                      : std::sqrt(orig_val));
+      }
     }
-  }
+  });
   return diffmap;
 }
 
 void MaskPsychoImage(const PsychoImage& pi0, const PsychoImage& pi1,
                      const size_t xsize, const size_t ysize,
                      std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask,
-                     std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc) {
+                     std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc,
+                     int num_threads = 1) {
   std::vector<ImageF> mask_xyb0 = CreatePlanes<float>(xsize, ysize, 3);
   std::vector<ImageF> mask_xyb1 = CreatePlanes<float>(xsize, ysize, 3);
   static const double muls[4] = {
@@ -755,28 +954,32 @@ void MaskPsychoImage(const PsychoImage& pi0, const PsychoImage& pi1,
   for (int i = 0; i < 2; ++i) {
     double a = muls[2 * i];
     double b = muls[2 * i + 1];
-    for (size_t y = 0; y < ysize; ++y) {
-      const float* const BUTTERAUGLI_RESTRICT row_hf0 = pi0.hf[i].Row(y);
-      const float* const BUTTERAUGLI_RESTRICT row_hf1 = pi1.hf[i].Row(y);
-      const float* const BUTTERAUGLI_RESTRICT row_uhf0 = pi0.uhf[i].Row(y);
-      const float* const BUTTERAUGLI_RESTRICT row_uhf1 = pi1.uhf[i].Row(y);
-      float* const BUTTERAUGLI_RESTRICT row0 = mask_xyb0[i].Row(y);
-      float* const BUTTERAUGLI_RESTRICT row1 = mask_xyb1[i].Row(y);
-      for (size_t x = 0; x < xsize; ++x) {
-        row0[x] = a * row_uhf0[x] + b * row_hf0[x];
-        row1[x] = a * row_uhf1[x] + b * row_hf1[x];
+    ParallelRows(num_threads, ysize, [&](size_t y_start, size_t y_end) {
+      for (size_t y = y_start; y < y_end; ++y) {
+        const float* row_hf0 = pi0.hf[i].Row(y);
+        const float* row_hf1 = pi1.hf[i].Row(y);
+        const float* row_uhf0 = pi0.uhf[i].Row(y);
+        const float* row_uhf1 = pi1.uhf[i].Row(y);
+        float* row0 = mask_xyb0[i].Row(y);
+        float* row1 = mask_xyb1[i].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          row0[x] = a * row_uhf0[x] + b * row_hf0[x];
+          row1[x] = a * row_uhf1[x] + b * row_hf1[x];
+        }
       }
-    }
+    });
   }
-  Mask(mask_xyb0, mask_xyb1, mask, mask_dc);
+  Mask(mask_xyb0, mask_xyb1, mask, mask_dc, num_threads);
 }
 
 ButteraugliComparator::ButteraugliComparator(const std::vector<ImageF>& rgb0,
-                                             double hf_asymmetry)
+                                             double hf_asymmetry,
+                                             int num_threads)
     : xsize_(rgb0[0].xsize()),
       ysize_(rgb0[0].ysize()),
       num_pixels_(xsize_ * ysize_),
-      hf_asymmetry_(hf_asymmetry) {
+      hf_asymmetry_(hf_asymmetry),
+      num_threads_(num_threads) {
   if (xsize_ < 8 || ysize_ < 8) return;
   std::vector<ImageF> xyb0 = OpsinDynamicsImage(rgb0);
   SeparateFrequencies(xsize_, ysize_, xyb0, pi0_);
@@ -812,6 +1015,7 @@ void ButteraugliComparator::DiffmapPsychoImage(const PsychoImage& pi1,
   if (xsize_ < 8 || ysize_ < 8) {
     return;
   }
+  const int nt = num_threads_;
   std::vector<ImageF> block_diff_dc(3);
   std::vector<ImageF> block_diff_ac(3);
   for (int c = 0; c < 3; ++c) {
@@ -877,25 +1081,25 @@ void ButteraugliComparator::DiffmapPsychoImage(const PsychoImage& pi1,
   static const double kSigmaHfX = 10.6666499623;
   static const double w = 884.809801415;
   SameNoiseLevels(pi0_.hf[1], pi1.hf[1], kSigmaHfX, w, maxclamp,
-                  &block_diff_ac[1]);
+                  &block_diff_ac[1], nt);
 
   for (int c = 0; c < 3; ++c) {
     if (c < 2) {
       L2DiffAsymmetric(pi0_.hf[c], pi1.hf[c],
                        wmul[c] * hf_asymmetry_,
                        wmul[c] / hf_asymmetry_,
-                       &block_diff_ac[c]);
+                       &block_diff_ac[c], nt);
     }
-    L2Diff(pi0_.mf[c], pi1.mf[c], wmul[3 + c], &block_diff_ac[c]);
-    L2Diff(pi0_.lf[c], pi1.lf[c], wmul[6 + c], &block_diff_dc[c]);
+    L2Diff(pi0_.mf[c], pi1.mf[c], wmul[3 + c], &block_diff_ac[c], nt);
+    L2Diff(pi0_.lf[c], pi1.lf[c], wmul[6 + c], &block_diff_dc[c], nt);
   }
 
   std::vector<ImageF> mask_xyb;
   std::vector<ImageF> mask_xyb_dc;
-  MaskPsychoImage(pi0_, pi1, xsize_, ysize_, &mask_xyb, &mask_xyb_dc);
+  MaskPsychoImage(pi0_, pi1, xsize_, ysize_, &mask_xyb, &mask_xyb_dc, nt);
 
   result = CalculateDiffmap(
-      CombineChannels(mask_xyb, mask_xyb_dc, block_diff_dc, block_diff_ac));
+      CombineChannels(mask_xyb, mask_xyb_dc, block_diff_dc, block_diff_ac, nt), nt);
 }
 
 // Allows PaddedMaltaUnit to call either function via overloading.
@@ -1455,7 +1659,8 @@ static void MaltaDiffMapImpl(const ImageF& lum0, const ImageF& lum1,
                              const double w_0lt1,
                              double norm1,
                              const double len, const double mulli,
-                             ImageF* block_diff_ac) {
+                             ImageF* block_diff_ac,
+                             int num_threads = 1) {
   const float kWeight0 = 0.5;
   const float kWeight1 = 0.33;
 
@@ -1464,98 +1669,105 @@ static void MaltaDiffMapImpl(const ImageF& lum0, const ImageF& lum1,
   const float norm2_0gt1 = w_pre0gt1 * norm1;
   const float norm2_0lt1 = w_pre0lt1 * norm1;
 
-  std::vector<float> diffs(ysize_ * xsize_);
-  for (size_t y = 0, ix = 0; y < ysize_; ++y) {
-    const float* BUTTERAUGLI_RESTRICT const row0 = lum0.Row(y);
-    const float* BUTTERAUGLI_RESTRICT const row1 = lum1.Row(y);
-    for (size_t x = 0; x < xsize_; ++x, ++ix) {
-      const float absval = 0.5 * std::abs(row0[x]) + 0.5 * std::abs(row1[x]);
-      const float diff = row0[x] - row1[x];
-      const float scaler = norm2_0gt1 / (static_cast<float>(norm1) + absval);
+  const size_t mdi_xsize = xsize_;
+  const size_t mdi_ysize = ysize_;
+  std::vector<float> diffs(mdi_ysize * mdi_xsize);
+  ParallelRows(num_threads, mdi_ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      size_t ix = y * mdi_xsize;
+      const float* row0 = lum0.Row(y);
+      const float* row1 = lum1.Row(y);
+      for (size_t x = 0; x < mdi_xsize; ++x, ++ix) {
+        const float absval = 0.5 * std::abs(row0[x]) + 0.5 * std::abs(row1[x]);
+        const float diff = row0[x] - row1[x];
+        const float scaler = norm2_0gt1 / (static_cast<float>(norm1) + absval);
 
-      // Primary symmetric quadratic objective.
-      diffs[ix] = scaler * diff;
+        // Primary symmetric quadratic objective.
+        diffs[ix] = scaler * diff;
 
-      const float scaler2 = norm2_0lt1 / (static_cast<float>(norm1) + absval);
-      const double fabs0 = fabs(row0[x]);
+        const float scaler2 = norm2_0lt1 / (static_cast<float>(norm1) + absval);
+        const double fabs0 = fabs(row0[x]);
 
-      // Secondary half-open quadratic objectives.
-      const double too_small = 0.55 * fabs0;
-      const double too_big = 1.05 * fabs0;
+        // Secondary half-open quadratic objectives.
+        const double too_small = 0.55 * fabs0;
+        const double too_big = 1.05 * fabs0;
 
-      if (row0[x] < 0) {
-        if (row1[x] > -too_small) {
-          double impact = scaler2 * (row1[x] + too_small);
-          if (diff < 0) {
-            diffs[ix] -= impact;
-          } else {
-            diffs[ix] += impact;
+        if (row0[x] < 0) {
+          if (row1[x] > -too_small) {
+            double impact = scaler2 * (row1[x] + too_small);
+            if (diff < 0) {
+              diffs[ix] -= impact;
+            } else {
+              diffs[ix] += impact;
+            }
+          } else if (row1[x] < -too_big) {
+            double impact = scaler2 * (-row1[x] - too_big);
+            if (diff < 0) {
+              diffs[ix] -= impact;
+            } else {
+              diffs[ix] += impact;
+            }
           }
-        } else if (row1[x] < -too_big) {
-          double impact = scaler2 * (-row1[x] - too_big);
-          if (diff < 0) {
-            diffs[ix] -= impact;
-          } else {
-            diffs[ix] += impact;
-          }
-        }
-      } else {
-        if (row1[x] < too_small) {
-          double impact = scaler2 * (too_small - row1[x]);
-          if (diff < 0) {
-            diffs[ix] -= impact;
-          } else {
-            diffs[ix] += impact;
-          }
-        } else if (row1[x] > too_big) {
-          double impact = scaler2 * (row1[x] - too_big);
-          if (diff < 0) {
-            diffs[ix] -= impact;
-          } else {
-            diffs[ix] += impact;
+        } else {
+          if (row1[x] < too_small) {
+            double impact = scaler2 * (too_small - row1[x]);
+            if (diff < 0) {
+              diffs[ix] -= impact;
+            } else {
+              diffs[ix] += impact;
+            }
+          } else if (row1[x] > too_big) {
+            double impact = scaler2 * (row1[x] - too_big);
+            if (diff < 0) {
+              diffs[ix] -= impact;
+            } else {
+              diffs[ix] += impact;
+            }
           }
         }
       }
     }
-  }
+  });
 
-  size_t y0 = 0;
-  // Top
-  for (; y0 < 4; ++y0) {
-    float* const BUTTERAUGLI_RESTRICT row_diff = block_diff_ac->Row(y0);
-    for (size_t x0 = 0; x0 < xsize_; ++x0) {
-      row_diff[x0] +=
-          PaddedMaltaUnit<false, Tag>(&diffs[0], x0, y0, xsize_, ysize_);
-    }
-  }
-
-  // Middle
-  for (; y0 < ysize_ - 4; ++y0) {
-    float* const BUTTERAUGLI_RESTRICT row_diff = block_diff_ac->Row(y0);
-    size_t x0 = 0;
-    for (; x0 < 4; ++x0) {
-      row_diff[x0] +=
-          PaddedMaltaUnit<false, Tag>(&diffs[0], x0, y0, xsize_, ysize_);
-    }
-    for (; x0 < xsize_ - 4; ++x0) {
-      row_diff[x0] +=
-          PaddedMaltaUnit<true, Tag>(&diffs[0], x0, y0, xsize_, ysize_);
+  float* diffs_ptr = &diffs[0];
+  ParallelRows(num_threads, mdi_ysize, [&](size_t y_start, size_t y_end) {
+    size_t y0 = y_start;
+    // Top border (rows 0-3)
+    for (; y0 < std::min<size_t>(4, y_end); ++y0) {
+      float* row_diff = block_diff_ac->Row(y0);
+      for (size_t x0 = 0; x0 < mdi_xsize; ++x0) {
+        row_diff[x0] +=
+            PaddedMaltaUnit<false, Tag>(diffs_ptr, x0, y0, mdi_xsize, mdi_ysize);
+      }
     }
 
-    for (; x0 < xsize_; ++x0) {
-      row_diff[x0] +=
-          PaddedMaltaUnit<false, Tag>(&diffs[0], x0, y0, xsize_, ysize_);
+    // Middle rows
+    for (; y0 < std::min<size_t>(mdi_ysize - 4, y_end); ++y0) {
+      float* row_diff = block_diff_ac->Row(y0);
+      size_t x0 = 0;
+      for (; x0 < 4; ++x0) {
+        row_diff[x0] +=
+            PaddedMaltaUnit<false, Tag>(diffs_ptr, x0, y0, mdi_xsize, mdi_ysize);
+      }
+      for (; x0 < mdi_xsize - 4; ++x0) {
+        row_diff[x0] +=
+            PaddedMaltaUnit<true, Tag>(diffs_ptr, x0, y0, mdi_xsize, mdi_ysize);
+      }
+      for (; x0 < mdi_xsize; ++x0) {
+        row_diff[x0] +=
+            PaddedMaltaUnit<false, Tag>(diffs_ptr, x0, y0, mdi_xsize, mdi_ysize);
+      }
     }
-  }
 
-  // Bottom
-  for (; y0 < ysize_; ++y0) {
-    float* const BUTTERAUGLI_RESTRICT row_diff = block_diff_ac->Row(y0);
-    for (size_t x0 = 0; x0 < xsize_; ++x0) {
-      row_diff[x0] +=
-          PaddedMaltaUnit<false, Tag>(&diffs[0], x0, y0, xsize_, ysize_);
+    // Bottom border
+    for (; y0 < y_end; ++y0) {
+      float* row_diff = block_diff_ac->Row(y0);
+      for (size_t x0 = 0; x0 < mdi_xsize; ++x0) {
+        row_diff[x0] +=
+            PaddedMaltaUnit<false, Tag>(diffs_ptr, x0, y0, mdi_xsize, mdi_ysize);
+      }
     }
-  }
+  });
 }
 
 void ButteraugliComparator::MaltaDiffMap(
@@ -1568,7 +1780,7 @@ void ButteraugliComparator::MaltaDiffMap(
   static const double mulli = 0.354191303559;
   MaltaDiffMapImpl<MaltaTag>(lum0, lum1, xsize_, ysize_, w_0gt1, w_0lt1,
                              norm1, len,
-                             mulli, block_diff_ac);
+                             mulli, block_diff_ac, num_threads_);
 }
 
 void ButteraugliComparator::MaltaDiffMapLF(
@@ -1582,32 +1794,37 @@ void ButteraugliComparator::MaltaDiffMapLF(
   MaltaDiffMapImpl<MaltaTagLF>(lum0, lum1, xsize_, ysize_,
                                w_0gt1, w_0lt1,
                                norm1, len,
-                               mulli, block_diff_ac);
+                               mulli, block_diff_ac, num_threads_);
 }
 
 ImageF ButteraugliComparator::CombineChannels(
     const std::vector<ImageF>& mask_xyb,
     const std::vector<ImageF>& mask_xyb_dc,
     const std::vector<ImageF>& block_diff_dc,
-    const std::vector<ImageF>& block_diff_ac) const {
+    const std::vector<ImageF>& block_diff_ac,
+    int num_threads) const {
   PROFILER_FUNC;
-  ImageF result(xsize_, ysize_);
-  for (size_t y = 0; y < ysize_; ++y) {
-    float* const BUTTERAUGLI_RESTRICT row_out = result.Row(y);
-    for (size_t x = 0; x < xsize_; ++x) {
-      float mask[3];
-      float dc_mask[3];
-      float diff_dc[3];
-      float diff_ac[3];
-      for (int i = 0; i < 3; ++i) {
-        mask[i] = mask_xyb[i].Row(y)[x];
-        dc_mask[i] = mask_xyb_dc[i].Row(y)[x];
-        diff_dc[i] = block_diff_dc[i].Row(y)[x];
-        diff_ac[i] = block_diff_ac[i].Row(y)[x];
+  const size_t cc_xsize = xsize_;
+  const size_t cc_ysize = ysize_;
+  ImageF result(cc_xsize, cc_ysize);
+  ParallelRows(num_threads, cc_ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      float* row_out = result.Row(y);
+      for (size_t x = 0; x < cc_xsize; ++x) {
+        float mask[3];
+        float dc_mask[3];
+        float diff_dc[3];
+        float diff_ac[3];
+        for (int i = 0; i < 3; ++i) {
+          mask[i] = mask_xyb[i].Row(y)[x];
+          dc_mask[i] = mask_xyb_dc[i].Row(y)[x];
+          diff_dc[i] = block_diff_dc[i].Row(y)[x];
+          diff_ac[i] = block_diff_ac[i].Row(y)[x];
+        }
+        row_out[x] = (DotProduct(diff_dc, dc_mask) + DotProduct(diff_ac, mask));
       }
-      row_out[x] = (DotProduct(diff_dc, dc_mask) + DotProduct(diff_ac, mask));
     }
-  }
+  });
   return result;
 }
 
@@ -1619,6 +1836,42 @@ double ButteraugliScoreFromDiffmap(const ImageF& diffmap) {
     for (size_t x = 0; x < diffmap.xsize(); ++x) {
       retval = std::max(retval, row[x]);
     }
+  }
+  return retval;
+}
+
+double ButteraugliScoreFromDiffmapMt(const ImageF& diffmap, int num_threads) {
+  PROFILER_FUNC;
+  if (num_threads <= 1) {
+    return ButteraugliScoreFromDiffmap(diffmap);
+  }
+  const size_t bsd_xsize = diffmap.xsize();
+  const size_t bsd_ysize = diffmap.ysize();
+  std::vector<float> thread_max(num_threads, 0.0f);
+  ThreadPool pool(num_threads);
+  pool.ParallelFor(bsd_ysize, [&](size_t y_start, size_t y_end) {
+    int tid = 0;
+    // Determine thread index from y_start
+    size_t per_thread = bsd_ysize / num_threads;
+    size_t remainder = bsd_ysize % num_threads;
+    size_t cur = 0;
+    for (int i = 0; i < num_threads; ++i) {
+      size_t chunk = per_thread + (static_cast<size_t>(i) < remainder ? 1 : 0);
+      if (cur == y_start) { tid = i; break; }
+      cur += chunk;
+    }
+    float local_max = 0.0f;
+    for (size_t y = y_start; y < y_end; ++y) {
+      const float* row = diffmap.Row(y);
+      for (size_t x = 0; x < bsd_xsize; ++x) {
+        if (row[x] > local_max) local_max = row[x];
+      }
+    }
+    thread_max[tid] = local_max;
+  });
+  float retval = 0.0f;
+  for (int i = 0; i < num_threads; ++i) {
+    if (thread_max[i] > retval) retval = thread_max[i];
   }
   return retval;
 }
@@ -1732,7 +1985,8 @@ ImageF DiffPrecompute(const ImageF& xyb0, const ImageF& xyb1) {
 void Mask(const std::vector<ImageF>& xyb0,
           const std::vector<ImageF>& xyb1,
           std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask,
-          std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc) {
+          std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc,
+          int num_threads) {
   PROFILER_FUNC;
   const size_t xsize = xyb0[0].xsize();
   const size_t ysize = xyb0[0].ysize();
@@ -1755,11 +2009,15 @@ void Mask(const std::vector<ImageF>& xyb0,
     ImageF diff = DiffPrecompute(xyb0[0], xyb1[0]);
     ImageF blurred = Blur(diff, r2, border_ratio);
     (*mask)[0] = ImageF(xsize, ysize);
-    for (size_t y = 0; y < ysize; ++y) {
-      for (size_t x = 0; x < xsize; ++x) {
-        (*mask)[0].Row(y)[x] = blurred.Row(y)[x];
+    ParallelRows(num_threads, ysize, [&](size_t y_start, size_t y_end) {
+      for (size_t y = y_start; y < y_end; ++y) {
+        const float* row_blur = blurred.Row(y);
+        float* row_mask = (*mask)[0].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          row_mask[x] = row_blur[x];
+        }
       }
-    }
+    });
   }
   {
     // Y component
@@ -1767,14 +2025,20 @@ void Mask(const std::vector<ImageF>& xyb0,
     ImageF diff = DiffPrecompute(xyb0[1], xyb1[1]);
     ImageF blurred1 = Blur(diff, r0, border_ratio);
     ImageF blurred2 = Blur(diff, r1, border_ratio);
-    for (size_t y = 0; y < ysize; ++y) {
-      for (size_t x = 0; x < xsize; ++x) {
-        const double val = normalizer * (
-            muls[0] * blurred1.Row(y)[x] +
-            muls[1] * blurred2.Row(y)[x]);
-        (*mask)[1].Row(y)[x] = val;
+    const double nm = normalizer;
+    const double m0 = muls[0];
+    const double m1 = muls[1];
+    ParallelRows(num_threads, ysize, [&](size_t y_start, size_t y_end) {
+      for (size_t y = y_start; y < y_end; ++y) {
+        const float* row_b1 = blurred1.Row(y);
+        const float* row_b2 = blurred2.Row(y);
+        float* row_mask = (*mask)[1].Row(y);
+        for (size_t x = 0; x < xsize; ++x) {
+          const double val = nm * (m0 * row_b1[x] + m1 * row_b2[x]);
+          row_mask[x] = val;
+        }
       }
-    }
+    });
   }
   // B component
   (*mask)[2] = ImageF(xsize, ysize);
@@ -1790,27 +2054,49 @@ void Mask(const std::vector<ImageF>& xyb0,
   static const double w_ytob_lf = 21.6804277046;
   static const double p1_to_p0 = 0.0513061271723;
 
-  for (size_t y = 0; y < ysize; ++y) {
-    for (size_t x = 0; x < xsize; ++x) {
-      const double s0 = (*mask)[0].Row(y)[x];
-      const double s1 = (*mask)[1].Row(y)[x];
-      const double p1 = mul[1] * w11 * s1;
-      const double p0 = mul[0] * w00 * s0 + p1_to_p0 * p1;
+  const double mul1_w11 = mul[1] * w11;
+  const double mul0_w00 = mul[0] * w00;
+  const double whf = w_ytob_hf;
+  const double wlf = w_ytob_lf;
+  ParallelRows(num_threads, ysize, [&](size_t y_start, size_t y_end) {
+    for (size_t y = y_start; y < y_end; ++y) {
+      const float* row_mask0 = (*mask)[0].Row(y);
+      const float* row_mask1 = (*mask)[1].Row(y);
+      float* row_m0 = (*mask)[0].Row(y);
+      float* row_m1 = (*mask)[1].Row(y);
+      float* row_m2 = (*mask)[2].Row(y);
+      float* row_dc0 = (*mask_dc)[0].Row(y);
+      float* row_dc1 = (*mask_dc)[1].Row(y);
+      float* row_dc2 = (*mask_dc)[2].Row(y);
+      for (size_t x = 0; x < xsize; ++x) {
+        const double s0 = row_mask0[x];
+        const double s1 = row_mask1[x];
+        const double p1 = mul1_w11 * s1;
+        const double p0 = mul0_w00 * s0 + p1_to_p0 * p1;
 
-      (*mask)[0].Row(y)[x] = MaskX(p0);
-      (*mask)[1].Row(y)[x] = MaskY(p1);
-      (*mask)[2].Row(y)[x] = w_ytob_hf * MaskY(p1);
-      (*mask_dc)[0].Row(y)[x] = MaskDcX(p0);
-      (*mask_dc)[1].Row(y)[x] = MaskDcY(p1);
-      (*mask_dc)[2].Row(y)[x] = w_ytob_lf * MaskDcY(p1);
+        row_m0[x] = MaskX(p0);
+        row_m1[x] = MaskY(p1);
+        row_m2[x] = whf * MaskY(p1);
+        row_dc0[x] = MaskDcX(p0);
+        row_dc1[x] = MaskDcY(p1);
+        row_dc2[x] = wlf * MaskDcY(p1);
+      }
     }
-  }
+  });
 }
 
 void ButteraugliDiffmap(const std::vector<ImageF> &rgb0_image,
                         const std::vector<ImageF> &rgb1_image,
                         double hf_asymmetry,
                         ImageF &result_image) {
+  ButteraugliDiffmapMt(rgb0_image, rgb1_image, hf_asymmetry, result_image, 1);
+}
+
+void ButteraugliDiffmapMt(const std::vector<ImageF> &rgb0_image,
+                          const std::vector<ImageF> &rgb1_image,
+                          double hf_asymmetry,
+                          ImageF &result_image,
+                          int num_threads) {
   PROFILER_FUNC;
   const size_t xsize = rgb0_image[0].xsize();
   const size_t ysize = rgb0_image[0].ysize();
@@ -1846,7 +2132,7 @@ void ButteraugliDiffmap(const std::vector<ImageF> &rgb0_image,
     }
     return;
   }
-  ButteraugliComparator butteraugli(rgb0_image, hf_asymmetry);
+  ButteraugliComparator butteraugli(rgb0_image, hf_asymmetry, num_threads);
   butteraugli.Diffmap(rgb1_image, result_image);
 }
 

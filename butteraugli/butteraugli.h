@@ -21,7 +21,9 @@
 
 #include <cassert>
 #include <cmath>
+#include <functional>
 #include <cstdint>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -424,7 +426,7 @@ struct PsychoImage {
 
 class ButteraugliComparator {
  public:
-  ButteraugliComparator(const std::vector<ImageF>& rgb0, double hf_asymmetry);
+  ButteraugliComparator(const std::vector<ImageF>& rgb0, double hf_asymmetry, int num_threads = 1);
 
   // Computes the butteraugli map between the original image given in the
   // constructor and the distorted image give here.
@@ -458,13 +460,15 @@ class ButteraugliComparator {
   ImageF CombineChannels(const std::vector<ImageF>& scale_xyb,
                          const std::vector<ImageF>& scale_xyb_dc,
                          const std::vector<ImageF>& block_diff_dc,
-                         const std::vector<ImageF>& block_diff_ac) const;
+                         const std::vector<ImageF>& block_diff_ac,
+                         int num_threads = 1) const;
 
   const size_t xsize_;
   const size_t ysize_;
   const size_t num_pixels_;
   float hf_asymmetry_;
   PsychoImage pi0_;
+  int num_threads_;
 };
 
 void ButteraugliDiffmap(const std::vector<ImageF> &rgb0,
@@ -472,7 +476,14 @@ void ButteraugliDiffmap(const std::vector<ImageF> &rgb0,
                         double hf_asymmetry,
                         ImageF &diffmap);
 
+void ButteraugliDiffmapMt(const std::vector<ImageF> &rgb0,
+                          const std::vector<ImageF> &rgb1,
+                          double hf_asymmetry,
+                          ImageF &diffmap,
+                          int num_threads);
+
 double ButteraugliScoreFromDiffmap(const ImageF& distmap);
+double ButteraugliScoreFromDiffmapMt(const ImageF& distmap, int num_threads);
 
 // Generate rgb-representation of the distance between two images.
 void CreateHeatMapImage(const std::vector<float> &distmap,
@@ -485,7 +496,8 @@ void CreateHeatMapImage(const std::vector<float> &distmap,
 void Mask(const std::vector<ImageF>& xyb0,
           const std::vector<ImageF>& xyb1,
           std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask,
-          std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc);
+          std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc,
+          int num_threads = 1);
 
 template <class V>
 BUTTERAUGLI_INLINE void RgbToXyb(const V &r, const V &g, const V &b,
@@ -534,6 +546,22 @@ BUTTERAUGLI_INLINE void OpsinAbsorbance(const V &in0, const V &in1,
   *out1 = mix4 * in0 + mix5 * in1 + mix6 * in2 + mix7;
   *out2 = mix8 * in0 + mix9 * in1 + mix10 * in2 + mix11;
 }
+
+// Simple thread pool for deterministic parallel execution.
+class ThreadPool {
+ public:
+  explicit ThreadPool(int num_threads);
+  ~ThreadPool();
+
+  // Run func(start, end) in parallel across [0, total).
+  void ParallelFor(size_t total, std::function<void(size_t, size_t)> func);
+
+  int num_threads() const { return num_threads_; }
+
+ private:
+  int num_threads_;
+  std::vector<std::thread> workers_;
+};
 
 std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb);
 
