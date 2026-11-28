@@ -415,6 +415,50 @@ static inline std::vector<std::vector<T>> PackedFromPlanes(
   return packed;
 }
 
+// --- gamma 与颜色空间转换不借用参考图的缓存身份 ---
+// Color-space identity tag. Each image carries its own tag so that the
+// reference cache (pi0_) and distorted-image processing do not share or
+// inherit each other's gamma / color-space interpretation.
+enum class ColorSpaceTag {
+  kLinear,   // Already in linear-light (scene-referred) space.
+  kSrgb,     // sRGB transfer function (gamma ~2.2, display-referred).
+  kUnknown,  // Unspecified – treated as linear for backwards compatibility.
+};
+
+// sRGB to linear transfer function (per-channel, float domain).
+BUTTERAUGLI_INLINE double SrgbToLinearDouble(double srgb) {
+  // srgb is assumed to be in [0, 255].
+  const double normalized = srgb / 255.0;
+  double linear_normalized;
+  if (normalized <= 0.04045) {
+    linear_normalized = normalized / 12.92;
+  } else {
+    linear_normalized = std::pow((normalized + 0.055) / 1.055, 2.4);
+  }
+  return linear_normalized * 255.0;
+}
+
+BUTTERAUGLI_INLINE float SrgbToLinearFloat(float srgb) {
+  return static_cast<float>(SrgbToLinearDouble(static_cast<double>(srgb)));
+}
+
+// Converts a single-channel value from its tagged color space to linear,
+// so that the opsin-absorbance sensitivity curve (calibrated for linear
+// light) receives the correct input regardless of the original encoding.
+BUTTERAUGLI_INLINE double ToLinearForOpsin(double value, ColorSpaceTag tag) {
+  if (tag == ColorSpaceTag::kSrgb) {
+    return SrgbToLinearDouble(value);
+  }
+  return value;
+}
+
+BUTTERAUGLI_INLINE float ToLinearForOpsin(float value, ColorSpaceTag tag) {
+  if (tag == ColorSpaceTag::kSrgb) {
+    return SrgbToLinearFloat(value);
+  }
+  return value;
+}
+
 struct PsychoImage {
   std::vector<ImageF> uhf;
   std::vector<ImageF> hf;
@@ -424,15 +468,25 @@ struct PsychoImage {
 
 class ButteraugliComparator {
  public:
-  ButteraugliComparator(const std::vector<ImageF>& rgb0, double hf_asymmetry);
+  // --- gamma 与颜色空间转换不借用参考图的缓存身份 ---
+  // ref_tag identifies the color space of the reference image so that
+  // the cached pi0_ decomposition is computed with the correct gamma
+  // sensitivity curve and never implicitly borrowed by a distorted image
+  // that carries a different tag.
+  ButteraugliComparator(const std::vector<ImageF>& rgb0, double hf_asymmetry,
+                        ColorSpaceTag ref_tag = ColorSpaceTag::kUnknown);
 
   // Computes the butteraugli map between the original image given in the
   // constructor and the distorted image give here.
-  void Diffmap(const std::vector<ImageF>& rgb1, ImageF& result) const;
+  // dist_tag declares the distorted image's own color space; it does NOT
+  // inherit the reference tag.
+  void Diffmap(const std::vector<ImageF>& rgb1, ImageF& result,
+               ColorSpaceTag dist_tag = ColorSpaceTag::kUnknown) const;
 
   // Same as above, but OpsinDynamicsImage() was already applied.
   void DiffmapOpsinDynamicsImage(const std::vector<ImageF>& xyb1,
-                                 ImageF& result) const;
+                                 ImageF& result,
+                                 ColorSpaceTag dist_tag = ColorSpaceTag::kUnknown) const;
 
   // Same as above, but the frequency decomposition was already applied.
   void DiffmapPsychoImage(const PsychoImage& ps1, ImageF &result) const;
@@ -464,6 +518,7 @@ class ButteraugliComparator {
   const size_t ysize_;
   const size_t num_pixels_;
   float hf_asymmetry_;
+  ColorSpaceTag ref_gamma_tag_;  // gamma 与颜色空间转换不借用参考图的缓存身份
   PsychoImage pi0_;
 };
 
@@ -535,6 +590,10 @@ BUTTERAUGLI_INLINE void OpsinAbsorbance(const V &in0, const V &in1,
   *out2 = mix8 * in0 + mix9 * in1 + mix10 * in2 + mix11;
 }
 
+std::vector<ImageF> OpsinDynamicsImage(
+    const std::vector<ImageF>& rgb,
+    ColorSpaceTag tag = ColorSpaceTag::kUnknown);
+// Backwards-compatible overload delegates to the tagged version.
 std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb);
 
 ImageF Blur(const ImageF& in, float sigma, float border_ratio);

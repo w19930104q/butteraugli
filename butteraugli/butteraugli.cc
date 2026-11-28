@@ -325,7 +325,11 @@ static inline double Gamma(double v) {
   return GammaPolynomial(v);
 }
 
-std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb) {
+// --- gamma 与颜色空间转换不借用参考图的缓存身份 ---
+// Tagged overload: each image independently declares its color space so that
+// the opsin-absorbance sensitivity curve receives linear-light values.
+std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb,
+                                       ColorSpaceTag tag) {
   PROFILER_FUNC;
   std::vector<ImageF> xyb(3);
   std::vector<ImageF> blurred(3);
@@ -347,18 +351,27 @@ std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb) {
     for (size_t x = 0; x < rgb[0].xsize(); ++x) {
       float sensitivity[3];
       {
-        // Calculate sensitivity based on the smoothed image gamma derivative.
+        // Convert blurred samples to linear before feeding the opsin
+        // absorbance model, whose Gamma() sensitivity curve expects
+        // linear-light input.  The tag travels independently for
+        // reference and distorted so that changing the distorted
+        // image's color marking never bleeds into the reference cache.
         float pre_mixed0, pre_mixed1, pre_mixed2;
-        OpsinAbsorbance(row_blurred_r[x], row_blurred_g[x], row_blurred_b[x],
-                        &pre_mixed0, &pre_mixed1, &pre_mixed2);
-        // TODO: use new polynomial to compute Gamma(x)/x derivative.
+        OpsinAbsorbance(
+            ToLinearForOpsin(row_blurred_r[x], tag),
+            ToLinearForOpsin(row_blurred_g[x], tag),
+            ToLinearForOpsin(row_blurred_b[x], tag),
+            &pre_mixed0, &pre_mixed1, &pre_mixed2);
         sensitivity[0] = Gamma(pre_mixed0) / pre_mixed0;
         sensitivity[1] = Gamma(pre_mixed1) / pre_mixed1;
         sensitivity[2] = Gamma(pre_mixed2) / pre_mixed2;
       }
       float cur_mixed0, cur_mixed1, cur_mixed2;
-      OpsinAbsorbance(row_r[x], row_g[x], row_b[x],
-                      &cur_mixed0, &cur_mixed1, &cur_mixed2);
+      OpsinAbsorbance(
+          ToLinearForOpsin(row_r[x], tag),
+          ToLinearForOpsin(row_g[x], tag),
+          ToLinearForOpsin(row_b[x], tag),
+          &cur_mixed0, &cur_mixed1, &cur_mixed2);
       cur_mixed0 *= sensitivity[0];
       cur_mixed1 *= sensitivity[1];
       cur_mixed2 *= sensitivity[2];
@@ -367,6 +380,12 @@ std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb) {
     }
   }
   return xyb;
+}
+
+// Backwards-compatible overload -- delegates to the tagged version with
+// kUnknown (treated as linear), preserving existing call sites.
+std::vector<ImageF> OpsinDynamicsImage(const std::vector<ImageF>& rgb) {
+  return OpsinDynamicsImage(rgb, ColorSpaceTag::kUnknown);
 }
 
 // Make area around zero less important (remove it).
@@ -772,15 +791,22 @@ void MaskPsychoImage(const PsychoImage& pi0, const PsychoImage& pi1,
 }
 
 ButteraugliComparator::ButteraugliComparator(const std::vector<ImageF>& rgb0,
-                                             double hf_asymmetry)
+                                             double hf_asymmetry,
+                                             ColorSpaceTag ref_tag)
     : xsize_(rgb0[0].xsize()),
       ysize_(rgb0[0].ysize()),
       num_pixels_(xsize_ * ysize_),
-      hf_asymmetry_(hf_asymmetry) {
+      hf_asymmetry_(hf_asymmetry),
+      ref_gamma_tag_(ref_tag) {
   if (xsize_ < 8 || ysize_ < 8) return;
-  std::vector<ImageF> xyb0 = OpsinDynamicsImage(rgb0);
+  // --- gamma 与颜色空间转换不借用参考图的缓存身份 ---
+  // Reference image is converted with its own color-space tag;
+  // the resulting pi0_ cache carries that identity and is never
+  // overwritten by distorted-image processing.
+  std::vector<ImageF> xyb0 = OpsinDynamicsImage(rgb0, ref_gamma_tag_);
   SeparateFrequencies(xsize_, ysize_, xyb0, pi0_);
 }
+
 
 void ButteraugliComparator::Mask(
     std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask,
@@ -789,22 +815,29 @@ void ButteraugliComparator::Mask(
 }
 
 void ButteraugliComparator::Diffmap(const std::vector<ImageF>& rgb1,
-                                    ImageF &result) const {
+                                    ImageF &result,
+                                    ColorSpaceTag dist_tag) const {
   PROFILER_FUNC;
   if (xsize_ < 8 || ysize_ < 8) return;
-  DiffmapOpsinDynamicsImage(OpsinDynamicsImage(rgb1), result);
+  // --- gamma 与颜色空间转换不借用参考图的缓存身份 ---
+  // Distorted image uses its own color-space tag, never the reference's.
+  DiffmapOpsinDynamicsImage(OpsinDynamicsImage(rgb1, dist_tag), result, dist_tag);
 }
+
 
 void ButteraugliComparator::DiffmapOpsinDynamicsImage(
     const std::vector<ImageF>& xyb1,
-    ImageF &result) const {
+    ImageF &result,
+    ColorSpaceTag dist_tag) const {
   PROFILER_FUNC;
   if (xsize_ < 8 || ysize_ < 8) return;
+  (void)dist_tag;  // preserved for diagnostics; tag already applied in OpsinDynamicsImage
   PsychoImage pi1;
   SeparateFrequencies(xsize_, ysize_, xyb1, pi1);
   result = ImageF(xsize_, ysize_);
   DiffmapPsychoImage(pi1, result);
 }
+
 
 void ButteraugliComparator::DiffmapPsychoImage(const PsychoImage& pi1,
                                                ImageF& result) const {
