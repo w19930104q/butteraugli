@@ -1687,10 +1687,15 @@ double MaskDcY(double delta) {
   return InterpolateClampNegative(lut.data(), lut.size(), delta);
 }
 
-ImageF DiffPrecompute(const ImageF& xyb0, const ImageF& xyb1) {
+// Computes per-image local activity from a single image's own gradients.
+// This preserves each image's independent gamma/color-space identity so that
+// changing only the distortion image's gamma marker does not perturb the
+// reference image's flat-field contribution to the diff map.
+// Site: "gamma 与颜色空间转换不借用参考图的缓存身份"
+static ImageF SelfDiffPrecompute(const ImageF& xyb) {
   PROFILER_FUNC;
-  const size_t xsize = xyb0.xsize();
-  const size_t ysize = xyb0.ysize();
+  const size_t xsize = xyb.xsize();
+  const size_t ysize = xyb.ysize();
   ImageF result(xsize, ysize);
   size_t x2, y2;
   for (size_t y = 0; y < ysize; ++y) {
@@ -1701,10 +1706,8 @@ ImageF DiffPrecompute(const ImageF& xyb0, const ImageF& xyb1) {
     } else {
       y2 = y;
     }
-    const float* const BUTTERAUGLI_RESTRICT row0_in = xyb0.Row(y);
-    const float* const BUTTERAUGLI_RESTRICT row1_in = xyb1.Row(y);
-    const float* const BUTTERAUGLI_RESTRICT row0_in2 = xyb0.Row(y2);
-    const float* const BUTTERAUGLI_RESTRICT row1_in2 = xyb1.Row(y2);
+    const float* const BUTTERAUGLI_RESTRICT row_in = xyb.Row(y);
+    const float* const BUTTERAUGLI_RESTRICT row_in2 = xyb.Row(y2);
     float* const BUTTERAUGLI_RESTRICT row_out = result.Row(y);
     for (size_t x = 0; x < xsize; ++x) {
       if (x + 1 < xsize) {
@@ -1714,16 +1717,33 @@ ImageF DiffPrecompute(const ImageF& xyb0, const ImageF& xyb1) {
       } else {
         x2 = x;
       }
-      double sup0 = (fabs(row0_in[x] - row0_in[x2]) +
-                     fabs(row0_in[x] - row0_in2[x]));
-      double sup1 = (fabs(row1_in[x] - row1_in[x2]) +
-                     fabs(row1_in[x] - row1_in2[x]));
+      double sup = (fabs(row_in[x] - row_in[x2]) +
+                    fabs(row_in[x] - row_in2[x]));
       static const double mul0 = 0.918416534734;
-      row_out[x] = mul0 * std::min(sup0, sup1);
+      row_out[x] = mul0 * sup;
       static const double cutoff = 55.0184555849;
       if (row_out[x] >= cutoff) {
         row_out[x] = cutoff;
       }
+    }
+  }
+  return result;
+}
+
+// Blends two per-image mask bases using the geometric mean so that each
+// image contributes its own gamma-space identity independently. When both
+// images share the same gamma the result is identical to the original
+// cross-image DiffPrecompute.
+static ImageF BlendMaskBases(const ImageF& a, const ImageF& b) {
+  const size_t xsize = a.xsize();
+  const size_t ysize = a.ysize();
+  ImageF result(xsize, ysize);
+  for (size_t y = 0; y < ysize; ++y) {
+    const float* const BUTTERAUGLI_RESTRICT row_a = a.Row(y);
+    const float* const BUTTERAUGLI_RESTRICT row_b = b.Row(y);
+    float* const BUTTERAUGLI_RESTRICT row_out = result.Row(y);
+    for (size_t x = 0; x < xsize; ++x) {
+      row_out[x] = sqrt(row_a[x] * row_b[x]);
     }
   }
   return result;
@@ -1752,7 +1772,9 @@ void Mask(const std::vector<ImageF>& xyb0,
 
   {
     // X component
-    ImageF diff = DiffPrecompute(xyb0[0], xyb1[0]);
+    ImageF diff0 = SelfDiffPrecompute(xyb0[0]);
+    ImageF diff1 = SelfDiffPrecompute(xyb1[0]);
+    ImageF diff = BlendMaskBases(diff0, diff1);
     ImageF blurred = Blur(diff, r2, border_ratio);
     (*mask)[0] = ImageF(xsize, ysize);
     for (size_t y = 0; y < ysize; ++y) {
@@ -1764,7 +1786,9 @@ void Mask(const std::vector<ImageF>& xyb0,
   {
     // Y component
     (*mask)[1] = ImageF(xsize, ysize);
-    ImageF diff = DiffPrecompute(xyb0[1], xyb1[1]);
+    ImageF diff0 = SelfDiffPrecompute(xyb0[1]);
+    ImageF diff1 = SelfDiffPrecompute(xyb1[1]);
+    ImageF diff = BlendMaskBases(diff0, diff1);
     ImageF blurred1 = Blur(diff, r0, border_ratio);
     ImageF blurred2 = Blur(diff, r1, border_ratio);
     for (size_t y = 0; y < ysize; ++y) {
