@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 
 
 // Restricted pointers speed up Convolution(); MSVC uses a different keyword.
@@ -898,6 +899,8 @@ void ButteraugliComparator::DiffmapPsychoImage(const PsychoImage& pi1,
       CombineChannels(mask_xyb, mask_xyb_dc, block_diff_dc, block_diff_ac));
 }
 
+
+
 // Allows PaddedMaltaUnit to call either function via overloading.
 struct MaltaTagLF {};
 struct MaltaTag {};
@@ -1558,6 +1561,144 @@ static void MaltaDiffMapImpl(const ImageF& lum0, const ImageF& lum1,
   }
 }
 
+
+// Tiled variant of MaltaDiffMapImpl.
+// Splits the image into a grid of tiles (each tile_size × tile_size).
+// Every tile carries its whole-image identity (position) so that the 9×9
+// neighbourhood lookups in MaltaUnit/PaddedMaltaUnit are identical to the
+// single-threaded whole-image case.
+//
+// When odd_size is true, edge tiles whose dimension is not a multiple of
+// tile_size are handled without double-counting any pixel.
+//
+// Results are accumulated into block_diff_ac; each pixel is written by
+// exactly one thread, guaranteeing deterministic output regardless of
+// thread count.
+template <class Tag>
+static void MaltaDiffMapImplTiled(const ImageF& lum0, const ImageF& lum1,
+                                  const size_t xsize_, const size_t ysize_,
+                                  const double w_0gt1,
+                                  const double w_0lt1,
+                                  double norm1,
+                                  const double len, const double mulli,
+                                  ImageF* block_diff_ac,
+                                  int num_threads, int tile_size,
+                                  bool odd_size) {
+  const float kWeight0 = 0.5;
+  const float kWeight1 = 0.33;
+
+  const double w_pre0gt1 = mulli * sqrt(kWeight0 * w_0gt1) / (len * 2 + 1);
+  const double w_pre0lt1 = mulli * sqrt(kWeight1 * w_0lt1) / (len * 2 + 1);
+  const float norm2_0gt1 = w_pre0gt1 * norm1;
+  const float norm2_0lt1 = w_pre0lt1 * norm1;
+
+  // Compute diffs for the whole image (point-wise, single-threaded).
+  std::vector<float> diffs(ysize_ * xsize_);
+  for (size_t y = 0, ix = 0; y < ysize_; ++y) {
+    const float* BUTTERAUGLI_RESTRICT const row0 = lum0.Row(y);
+    const float* BUTTERAUGLI_RESTRICT const row1 = lum1.Row(y);
+    for (size_t x = 0; x < xsize_; ++x, ++ix) {
+      const float absval = 0.5 * std::abs(row0[x]) + 0.5 * std::abs(row1[x]);
+      const float diff = row0[x] - row1[x];
+      const float scaler = norm2_0gt1 / (static_cast<float>(norm1) + absval);
+      diffs[ix] = scaler * diff;
+
+      const float scaler2 = norm2_0lt1 / (static_cast<float>(norm1) + absval);
+      const double fabs0 = fabs(row0[x]);
+      const double too_small = 0.55 * fabs0;
+      const double too_big = 1.05 * fabs0;
+
+      if (row0[x] < 0) {
+        if (row1[x] > -too_small) {
+          double impact = scaler2 * (row1[x] + too_small);
+          if (diff < 0) { diffs[ix] -= impact; } else { diffs[ix] += impact; }
+        } else if (row1[x] < -too_big) {
+          double impact = scaler2 * (-row1[x] - too_big);
+          if (diff < 0) { diffs[ix] -= impact; } else { diffs[ix] += impact; }
+        }
+      } else {
+        if (row1[x] < too_small) {
+          double impact = scaler2 * (too_small - row1[x]);
+          if (diff < 0) { diffs[ix] -= impact; } else { diffs[ix] += impact; }
+        } else if (row1[x] > too_big) {
+          double impact = scaler2 * (row1[x] - too_big);
+          if (diff < 0) { diffs[ix] -= impact; } else { diffs[ix] += impact; }
+        }
+      }
+    }
+  }
+
+  if (tile_size < 8) tile_size = 8;   // minimum for 9×9 neighbourhood
+  if (num_threads < 1) num_threads = 1;
+  if (num_threads > 64) num_threads = 64;
+
+  // Build tile grid.  Each tile is (tile_size × tile_size) except at the
+  // right/bottom edges where tiles may be smaller.
+  struct Tile {
+    size_t x0, y0, x1, y1;  // [x0, x1) × [y0, y1), whole-image coords
+  };
+  std::vector<Tile> tiles;
+  for (size_t ty = 0; ty < ysize_; ty += tile_size) {
+    size_t y1 = ty + tile_size;
+    if (y1 > ysize_) y1 = ysize_;
+    for (size_t tx = 0; tx < xsize_; tx += tile_size) {
+      size_t x1 = tx + tile_size;
+      if (x1 > xsize_) x1 = xsize_;
+      tiles.push_back({tx, ty, x1, y1});
+    }
+  }
+
+  // Distribute tiles across threads, preserving tile identity.
+  const size_t total_tiles = tiles.size();
+  const size_t tiles_per_thread =
+      (total_tiles + num_threads - 1) / num_threads;
+
+  std::vector<std::thread> workers;
+  workers.reserve(num_threads);
+
+  for (int t = 0; t < num_threads; ++t) {
+    const size_t tile_start = t * tiles_per_thread;
+    const size_t tile_end = std::min(total_tiles, tile_start + tiles_per_thread);
+    if (tile_start >= tile_end) break;
+
+    workers.emplace_back([&, tile_start, tile_end]() {
+      for (size_t ti = tile_start; ti < tile_end; ++ti) {
+        const Tile& tile = tiles[ti];
+        for (size_t y0 = tile.y0; y0 < tile.y1; ++y0) {
+          float* const BUTTERAUGLI_RESTRICT row_diff =
+              block_diff_ac->Row(y0);
+          if (y0 < 4 || y0 >= ysize_ - 4) {
+            // Border rows: use slow path.
+            for (size_t x0 = tile.x0; x0 < tile.x1; ++x0) {
+              row_diff[x0] +=
+                  PaddedMaltaUnit<false, Tag>(&diffs[0], x0, y0,
+                                              xsize_, ysize_);
+            }
+          } else {
+            // Interior rows.
+            for (size_t x0 = tile.x0; x0 < tile.x1; ++x0) {
+              if (x0 < 4 || x0 >= xsize_ - 4) {
+                row_diff[x0] +=
+                    PaddedMaltaUnit<false, Tag>(&diffs[0], x0, y0,
+                                                xsize_, ysize_);
+              } else {
+                row_diff[x0] +=
+                    PaddedMaltaUnit<true, Tag>(&diffs[0], x0, y0,
+                                               xsize_, ysize_);
+              }
+            }
+          }
+        }
+      }
+    });
+  }
+
+  for (auto& w : workers) {
+    w.join();
+  }
+}
+
+
 void ButteraugliComparator::MaltaDiffMap(
     const ImageF& lum0, const ImageF& lum1,
     const double w_0gt1,
@@ -1585,6 +1726,95 @@ void ButteraugliComparator::MaltaDiffMapLF(
                                mulli, block_diff_ac);
 }
 
+void ButteraugliComparator::DiffmapPsychoImageTiled(
+    const PsychoImage& pi1,
+    ImageF& result,
+    int num_threads, int tile_size, bool odd_size) const {
+  PROFILER_FUNC;
+  if (xsize_ < 8 || ysize_ < 8) {
+    return;
+  }
+  // Clamp threads to reasonable range.
+  if (num_threads < 1) num_threads = 1;
+  if (num_threads > 64) num_threads = 64;
+
+  std::vector<ImageF> block_diff_dc(3);
+  std::vector<ImageF> block_diff_ac(3);
+  for (int c = 0; c < 3; ++c) {
+    block_diff_dc[c] = ImageF(xsize_, ysize_, 0.0);
+    block_diff_ac[c] = ImageF(xsize_, ysize_, 0.0);
+  }
+
+  static const double wUhfMalta = 5.1409625726;
+  static const double norm1Uhf = 58.5001247061;
+  MaltaDiffMapImplTiled<MaltaTag>(pi0_.uhf[1], pi1.uhf[1],
+      xsize_, ysize_, wUhfMalta * hf_asymmetry_,
+      wUhfMalta / hf_asymmetry_, norm1Uhf,
+      3.75, 0.354191303559, &block_diff_ac[1], num_threads, tile_size, odd_size);
+
+  static const double wUhfMaltaX = 4.91743441556;
+  static const double norm1UhfX = 687196.39002;
+  MaltaDiffMapImplTiled<MaltaTag>(pi0_.uhf[0], pi1.uhf[0],
+      xsize_, ysize_, wUhfMaltaX * hf_asymmetry_,
+      wUhfMaltaX / hf_asymmetry_, norm1UhfX,
+      3.75, 0.354191303559, &block_diff_ac[0], num_threads, tile_size, odd_size);
+
+  static const double wHfMalta = 153.671655716;
+  static const double norm1Hf = 83150785.9592;
+  MaltaDiffMapImplTiled<MaltaTagLF>(pi0_.hf[1], pi1.hf[1],
+      xsize_, ysize_, wHfMalta * sqrt(hf_asymmetry_),
+      wHfMalta / sqrt(hf_asymmetry_), norm1Hf,
+      3.75, 0.405371989604, &block_diff_ac[1], num_threads, tile_size, odd_size);
+
+  static const double wHfMaltaX = 668.358918152;
+  static const double norm1HfX = 0.882954368025;
+  MaltaDiffMapImplTiled<MaltaTagLF>(pi0_.hf[0], pi1.hf[0],
+      xsize_, ysize_, wHfMaltaX * sqrt(hf_asymmetry_),
+      wHfMaltaX / sqrt(hf_asymmetry_), norm1HfX,
+      3.75, 0.405371989604, &block_diff_ac[0], num_threads, tile_size, odd_size);
+
+  static const double wMfMalta = 6841.81248144;
+  static const double norm1Mf = 0.0135134962487;
+  MaltaDiffMapImplTiled<MaltaTagLF>(pi0_.mf[1], pi1.mf[1],
+      xsize_, ysize_, wMfMalta, wMfMalta, norm1Mf,
+      3.75, 0.405371989604, &block_diff_ac[1], num_threads, tile_size, odd_size);
+
+  static const double wMfMaltaX = 813.901703816;
+  static const double norm1MfX = 16792.9322251;
+  MaltaDiffMapImplTiled<MaltaTagLF>(pi0_.mf[0], pi1.mf[0],
+      xsize_, ysize_, wMfMaltaX, wMfMaltaX, norm1MfX,
+      3.75, 0.405371989604, &block_diff_ac[0], num_threads, tile_size, odd_size);
+
+  // SameNoiseLevels, L2Diff, Mask, CombineChannels remain single-threaded;
+  // they are point-wise or use whole-image blurs that must be identical
+  // regardless of thread count.
+  static const double wmul[9] = {
+    0, 32.4449876135, 0, 0, 0, 0, 1.01370836411, 0, 1.74566011615,
+  };
+  static const double maxclamp = 85.7047444518;
+  static const double kSigmaHfX = 10.6666499623;
+  static const double w = 884.809801415;
+  SameNoiseLevels(pi0_.hf[1], pi1.hf[1], kSigmaHfX, w, maxclamp,
+                  &block_diff_ac[1]);
+
+  for (int c = 0; c < 3; ++c) {
+    if (c < 2) {
+      L2DiffAsymmetric(pi0_.hf[c], pi1.hf[c],
+                       wmul[c] * hf_asymmetry_,
+                       wmul[c] / hf_asymmetry_,
+                       &block_diff_ac[c]);
+    }
+    L2Diff(pi0_.mf[c], pi1.mf[c], wmul[3 + c], &block_diff_ac[c]);
+    L2Diff(pi0_.lf[c], pi1.lf[c], wmul[6 + c], &block_diff_dc[c]);
+  }
+
+  std::vector<ImageF> mask_xyb;
+  std::vector<ImageF> mask_xyb_dc;
+  MaskPsychoImage(pi0_, pi1, xsize_, ysize_, &mask_xyb, &mask_xyb_dc);
+
+  result = CalculateDiffmap(
+      CombineChannels(mask_xyb, mask_xyb_dc, block_diff_dc, block_diff_ac));
+}
 ImageF ButteraugliComparator::CombineChannels(
     const std::vector<ImageF>& mask_xyb,
     const std::vector<ImageF>& mask_xyb_dc,
@@ -1867,6 +2097,81 @@ bool ButteraugliInterface(const std::vector<ImageF> &rgb0,
     }
   }
   ButteraugliDiffmap(rgb0, rgb1, hf_asymmetry, diffmap);
+  diffvalue = ButteraugliScoreFromDiffmap(diffmap);
+  return true;
+}
+
+void ButteraugliDiffmapTiled(const std::vector<ImageF> &rgb0_image,
+                            const std::vector<ImageF> &rgb1_image,
+                            double hf_asymmetry,
+                            ImageF &result_image,
+                            int num_threads, int tile_size,
+                            bool odd_size) {
+  PROFILER_FUNC;
+  const size_t xsize = rgb0_image[0].xsize();
+  const size_t ysize = rgb0_image[0].ysize();
+  static const int kMax = 8;
+  if (xsize < kMax || ysize < kMax) {
+    int xborder = xsize < kMax ? (kMax - xsize) / 2 : 0;
+    int yborder = ysize < kMax ? (kMax - ysize) / 2 : 0;
+    size_t xscaled = std::max<size_t>(kMax, xsize);
+    size_t yscaled = std::max<size_t>(kMax, ysize);
+    std::vector<ImageF> scaled0 = CreatePlanes<float>(xscaled, yscaled, 3);
+    std::vector<ImageF> scaled1 = CreatePlanes<float>(xscaled, yscaled, 3);
+    for (int i = 0; i < 3; ++i) {
+      for (int y = 0; y < yscaled; ++y) {
+        for (int x = 0; x < xscaled; ++x) {
+          size_t x2 = std::min<size_t>(xsize - 1, std::max(0, x - xborder));
+          size_t y2 = std::min<size_t>(ysize - 1, std::max(0, y - yborder));
+          scaled0[i].Row(y)[x] = rgb0_image[i].Row(y2)[x2];
+          scaled1[i].Row(y)[x] = rgb1_image[i].Row(y2)[x2];
+        }
+      }
+    }
+    ImageF diffmap_scaled;
+    ButteraugliDiffmapTiled(scaled0, scaled1, hf_asymmetry, diffmap_scaled,
+                            num_threads, tile_size, odd_size);
+    result_image = ImageF(xsize, ysize);
+    for (int y = 0; y < ysize; ++y) {
+      for (int x = 0; x < xsize; ++x) {
+        result_image.Row(y)[x] = diffmap_scaled.Row(y + yborder)[x + xborder];
+      }
+    }
+    return;
+  }
+  ButteraugliComparator butteraugli(rgb0_image, hf_asymmetry);
+  std::vector<ImageF> xyb1 = OpsinDynamicsImage(rgb1_image);
+  PsychoImage pi1;
+  SeparateFrequencies(xsize, ysize, xyb1, pi1);
+  butteraugli.DiffmapPsychoImageTiled(pi1, result_image, num_threads,
+                                        tile_size, odd_size);
+}
+
+bool ButteraugliInterfaceTiled(const std::vector<ImageF> &rgb0,
+                               const std::vector<ImageF> &rgb1,
+                               float hf_asymmetry,
+                               const CompareOptions &options,
+                               ImageF &diffmap,
+                               double &diffvalue) {
+  const size_t xsize = rgb0[0].xsize();
+  const size_t ysize = rgb0[0].ysize();
+  if (xsize < 1 || ysize < 1) {
+    return false;
+  }
+  for (int i = 1; i < 3; i++) {
+    if (rgb0[i].xsize() != xsize || rgb0[i].ysize() != ysize ||
+        rgb1[i].xsize() != xsize || rgb1[i].ysize() != ysize) {
+      return false;
+    }
+  }
+  if (options.num_threads <= 1) {
+    // Fall back to single-threaded path for bit-identical results.
+    ButteraugliDiffmap(rgb0, rgb1, hf_asymmetry, diffmap);
+  } else {
+    ButteraugliDiffmapTiled(rgb0, rgb1, hf_asymmetry, diffmap,
+                            options.num_threads, options.tile_size,
+                            options.odd_size);
+  }
   diffvalue = ButteraugliScoreFromDiffmap(diffmap);
   return true;
 }

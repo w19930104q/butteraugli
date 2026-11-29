@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include "butteraugli/butteraugli.h"
 
@@ -360,16 +361,36 @@ void CreateHeatMapImage(const ImageF& distmap, double good_threshold,
 
 // main() function, within butteraugli namespace for convenience.
 int Run(int argc, char* argv[]) {
-  if (argc != 3 && argc != 4) {
+  // Parse optional flags: --threads=N --tile=N --quality=N --odd-size
+  butteraugli::CompareOptions options;
+  int img_argc = 0;
+  const char* img_argv[4] = {nullptr, nullptr, nullptr, nullptr};
+  for (int i = 1; i < argc; ++i) {
+    if (strncmp(argv[i], "--threads=", 10) == 0) {
+      options.num_threads = atoi(argv[i] + 10);
+    } else if (strncmp(argv[i], "--tile=", 7) == 0) {
+      options.tile_size = atoi(argv[i] + 7);
+    } else if (strncmp(argv[i], "--quality=", 10) == 0) {
+      options.quality = atoi(argv[i] + 10);
+    } else if (strcmp(argv[i], "--odd-size") == 0) {
+      options.odd_size = true;
+    } else if (img_argc < 4) {
+      img_argv[img_argc++] = argv[i];
+    } else {
+      fprintf(stderr, "Too many arguments\n");
+      return 1;
+    }
+  }
+  if (img_argc < 2) {
     fprintf(stderr,
-            "Usage: %s {image1.(png|jpg|jpeg)} {image2.(png|jpg|jpeg)} "
-            "[heatmap.ppm]\n",
+            "Usage: %s [--threads=N] [--tile=N] [--quality=N] [--odd-size] "
+            "{image1} {image2} [heatmap.ppm]\n",
             argv[0]);
     return 1;
   }
 
-  std::vector<Image8> rgb1 = ReadImageOrDie(argv[1]);
-  std::vector<Image8> rgb2 = ReadImageOrDie(argv[2]);
+  std::vector<Image8> rgb1 = ReadImageOrDie(img_argv[0]);
+  std::vector<Image8> rgb2 = ReadImageOrDie(img_argv[1]);
 
   if (rgb1.size() == 3 && rgb2.size() == 4) {
     // Adding a missing alpha channel to one of the images.
@@ -401,8 +422,13 @@ int Run(int argc, char* argv[]) {
   FromSrgbToLinear(rgb2, linear2, 0);
   ImageF diff_map, diff_map_on_white;
   double diff_value;
-  if (!butteraugli::ButteraugliInterface(linear1, linear2, 1.0,
-                                         diff_map, diff_value)) {
+  CompareOptions opts;
+  opts.num_threads = options.num_threads;
+  opts.tile_size = options.tile_size;
+  opts.quality = options.quality;
+  opts.odd_size = options.odd_size;
+  if (!butteraugli::ButteraugliInterfaceTiled(linear1, linear2, 1.0,
+                                              opts, diff_map, diff_value)) {
     fprintf(stderr, "Butteraugli comparison failed\n");
     return 1;
   }
@@ -413,9 +439,9 @@ int Run(int argc, char* argv[]) {
     FromSrgbToLinear(rgb1, linear1, 255);
     FromSrgbToLinear(rgb2, linear2, 255);
     double diff_value_on_white;
-    if (!butteraugli::ButteraugliInterface(linear1, linear2, 1.0,
-                                           diff_map_on_white,
-                                           diff_value_on_white)) {
+    if (!butteraugli::ButteraugliInterfaceTiled(linear1, linear2, 1.0,
+                                              opts, diff_map_on_white,
+                                              diff_value_on_white)) {
       fprintf(stderr, "Butteraugli comparison failed\n");
       return 1;
     }
@@ -426,15 +452,15 @@ int Run(int argc, char* argv[]) {
   }
   printf("%lf\n", diff_value);
 
-  if (argc == 4) {
+  if (img_argc >= 3) {
     const double good_quality = ::butteraugli::ButteraugliFuzzyInverse(1.5);
     const double bad_quality = ::butteraugli::ButteraugliFuzzyInverse(0.5);
     std::vector<uint8_t> rgb;
     CreateHeatMapImage(*diff_map_ptr, good_quality, bad_quality,
                        rgb1[0].xsize(), rgb2[0].ysize(), &rgb);
-    FILE* const fmap = fopen(argv[3], "wb");
+    FILE* const fmap = fopen(img_argv[2], "wb");
     if (fmap == NULL) {
-      fprintf(stderr, "Cannot open %s\n", argv[3]);
+      fprintf(stderr, "Cannot open %s\n", img_argv[2]);
       perror("fopen");
       return 1;
     }

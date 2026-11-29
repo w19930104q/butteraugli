@@ -27,6 +27,7 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <thread>
 
 #define BUTTERAUGLI_ENABLE_CHECKS 0
 
@@ -40,6 +41,28 @@ class Image;
 
 using Image8 = Image<uint8_t>;
 using ImageF = Image<float>;
+
+// Tiled multi-threading configuration for similarity comparison.
+// When num_threads > 1, the local-neighbourhood aggregation (MaltaDiffMap)
+// is split across tiles whose identity (position in the whole image) is
+// submitted so that every pixel's result is independent of thread count.
+struct CompareOptions {
+  // Number of threads; 1 (default) means single-threaded, original path.
+  int num_threads = 1;
+
+  // Tile size for parallel decomposition.  Each tile carries its full-image
+  // identity so that border handling and neighbourhood lookups are identical
+  // to the single-threaded whole-image case.
+  int tile_size = 17;
+
+  // Quality level [1..4]; reserves the parameter slot for future use.
+  int quality = 2;
+
+  // When true, image dimensions that are not a multiple of tile_size are
+  // handled without duplicating edge-tile contributions.
+  bool odd_size = false;
+};
+
 
 // ButteraugliInterface defines the public interface for butteraugli.
 //
@@ -78,6 +101,19 @@ bool ButteraugliInterface(const std::vector<ImageF> &rgb0,
                           float hf_asymmetry,
                           ImageF &diffmap,
                           double &diffvalue);
+
+
+// Multi-threaded variant of ButteraugliInterface.  The comparison is
+// tiled so that each tile carries its identity (position in the whole
+// image).  Thread-count changes do not alter final numerical values or
+// hot-spot coordinates.  Single-thread, zero-diff and common-stride
+// results are identical to ButteraugliInterface.
+bool ButteraugliInterfaceTiled(const std::vector<ImageF> &rgb0,
+                               const std::vector<ImageF> &rgb1,
+                               float hf_asymmetry,
+                               const CompareOptions &options,
+                               ImageF &diffmap,
+                               double &diffvalue);
 
 const double kButteraugliQuantLow = 0.26;
 const double kButteraugliQuantHigh = 1.454;
@@ -436,6 +472,10 @@ class ButteraugliComparator {
 
   // Same as above, but the frequency decomposition was already applied.
   void DiffmapPsychoImage(const PsychoImage& ps1, ImageF &result) const;
+
+  void DiffmapPsychoImageTiled(const PsychoImage& ps1, ImageF &result,
+                               int num_threads, int tile_size,
+                               bool odd_size) const;
 
   void Mask(std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask,
             std::vector<ImageF>* BUTTERAUGLI_RESTRICT mask_dc) const;
